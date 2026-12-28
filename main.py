@@ -1018,7 +1018,7 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
     )
     all_week_items = resp.get("Items", [])
 
-    # 표시 대상 필터: 0점 OR pending 잔존 OR 이번 주 결제 처리됨,
+    # 표시 대상 필터: 커트라인 미만(0점 포함) OR pending 잔존 OR 이번 주 결제 처리됨,
     # left_guild != True, 이번 주 면제 != True
     # (이번 주 결제 처리된 회원도 "벌금 취소" 버튼으로 되돌릴 수 있도록 목록에 유지)
     items: list[dict] = []
@@ -1031,7 +1031,11 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
         score = int(i.get("score", 0))
         pending = list(i.get("pending_weeks") or [])
         paid_this_week = i.get("last_fine_week") == week
-        if score == 0 or len(pending) > 0 or paid_this_week:
+        # 0점·커트라인 미달은 업로드 시점과 무관하게 점수로 바로 판단한다
+        # (커트라인 정책 도입 전에 올린 주차의 미달자도 목록에 뜨도록)
+        is_ghost = bool(i.get("is_ghost"))
+        below = (not is_ghost) and score < CUTOFF_SCORE
+        if below or len(pending) > 0 or paid_this_week:
             items.append(i)
 
     if not items:
