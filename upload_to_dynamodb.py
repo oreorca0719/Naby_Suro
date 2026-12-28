@@ -14,6 +14,8 @@ from decimal import Decimal
 from datetime import datetime
 from openpyxl import load_workbook
 
+from guild_config import CUTOFF_SCORE as DEFAULT_CUTOFF
+
 # ── 설정 ──────────────────────────────────────────────────────────
 TABLE_NAME = "maple_guild"
 AWS_REGION  = "ap-northeast-1"
@@ -76,6 +78,15 @@ def get_previous_fines(table) -> dict[str, dict]:
     return mapping
 
 
+def get_cutoff(table) -> int:
+    """관리자 페이지에서 정한 커트라인(METADATA.cutoff_score). 없으면 기본값."""
+    meta = table.get_item(Key={"week": "METADATA", "rank": 0}).get("Item") or {}
+    try:
+        return int(meta.get("cutoff_score") or DEFAULT_CUTOFF)
+    except (TypeError, ValueError):
+        return DEFAULT_CUTOFF
+
+
 def upload(file_path: str, week: str = None):
     week = week or datetime.now().strftime("%Y%m%d")
 
@@ -87,6 +98,8 @@ def upload(file_path: str, week: str = None):
 
     # 직전 주차 누적 벌금 정보 로드 (name 기준 매칭)
     prev_fines = get_previous_fines(table)
+    CUTOFF_SCORE = get_cutoff(table)
+    print(f"커트라인: {CUTOFF_SCORE:,}점 (관리자 페이지 설정값) — 미만이면 벌금 대상")
     print(f"직전 주차 누적 벌금 보유 회원 수: {len(prev_fines)}명")
 
     members = []
@@ -129,8 +142,8 @@ def upload(file_path: str, week: str = None):
 
             # pending_weeks 이월
             new_pending = list(prev["pending_weeks"])
-            # 새 주차에 0점이면 현재 주차도 pending에 추가
-            if score_int == 0 and week not in new_pending:
+            # 새 주차에 커트라인 미만(0점 포함)이면 현재 주차도 pending에 추가
+            if score_int < CUTOFF_SCORE and week not in new_pending:
                 new_pending.append(week)
 
             # 재가입 처리: 직전 주차에 left_guild=True 였더라도 새 주차에 등장하면 복귀
@@ -139,15 +152,15 @@ def upload(file_path: str, week: str = None):
                 rejoin_count += 1
                 # 재가입 시 미해결 누적은 그대로 두지 않고 깨끗한 상태로 재가입
                 # (탈퇴 시 pending이 비워졌고, 새로 미참하면 자동 추가)
-                new_pending = [week] if score_int == 0 else []
+                new_pending = [week] if score_int < CUTOFF_SCORE else []
 
             if new_pending:
                 item["pending_weeks"] = new_pending
 
             carried_count += 1
         else:
-            # 신규 회원: 새 주차 0점이면 pending에 추가
-            if score_int == 0:
+            # 신규 회원: 새 주차 커트라인 미만이면 pending에 추가
+            if score_int < CUTOFF_SCORE:
                 item["pending_weeks"] = [week]
 
         members.append(item)
@@ -188,6 +201,9 @@ def upload(file_path: str, week: str = None):
         ghost_count += 1
         print(f"  [자리표시 생성] {prev['name']} (pending={prev['pending_weeks']})")
 
+    below = [m for m in members if not m.get("is_ghost") and int(m["score"]) < CUTOFF_SCORE]
+    print(f"벌금 대상(커트라인 {CUTOFF_SCORE:,}점 미만): {len(below)}명 — 미참(0점) "
+          f"{sum(1 for m in below if int(m['score']) == 0)}명, 미달 {sum(1 for m in below if int(m['score']) > 0)}명")
     print(
         f"총 {len(members)}명 DynamoDB 업로드 시작... "
         f"(week={week}, 이월 {carried_count}명, 재가입 {rejoin_count}명, 자리표시 {ghost_count}명)"
@@ -197,11 +213,12 @@ def upload(file_path: str, week: str = None):
         for m in members:
             batch.put_item(Item=m)
 
-    table.put_item(Item={
-        "week":        "METADATA",
-        "rank":        0,
-        "latest_week": week,
-    })
+    # METADATA 의 다른 설정값(커트라인 등)을 지우지 않도록 latest_week 만 갱신한다
+    table.update_item(
+        Key={"week": "METADATA", "rank": 0},
+        UpdateExpression="SET latest_week = :w",
+        ExpressionAttributeValues={":w": week},
+    )
 
     print(f"완료! {len(members)}명 업로드됨 -> week={week}")
 

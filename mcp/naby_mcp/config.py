@@ -38,6 +38,11 @@ WORLD_NAME = os.environ.get("WORLD_NAME", "오로라")
 DYNAMODB_TABLE = os.environ.get("DYNAMODB_TABLE", "maple_guild")
 AWS_REGION = os.environ.get("AWS_REGION", "ap-northeast-1")
 
+# ── 벌금 정책 ─────────────────────────────────────────────────────
+# 주간 커트라인. 미만(0점 포함)이면 그 주차가 벌금 부과 대상(pending)이 된다.
+# 루트 guild_config.py 의 CUTOFF_SCORE 와 같은 값으로 맞춘다.
+CUTOFF_SCORE = int(os.environ.get("CUTOFF_SCORE", "55000"))
+
 # ── 검증 임계값 ───────────────────────────────────────────────────
 # 직전 주차 대비 이 비율 이상 변동하면 "확인 권장" 플래그.
 # 자동 차단이 아니라 관리자의 시선을 유도하는 용도라 넉넉하게 잡는다.

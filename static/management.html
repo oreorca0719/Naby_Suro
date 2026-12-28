@@ -631,6 +631,8 @@
       white-space: nowrap;
     }
     .miss-badge:disabled { opacity: 1; cursor: default; }
+    /* 커트라인 미달 배지 — 미참(빨강)과 구분되는 주황 */
+    .miss-badge.below-badge { background: rgba(251,146,60,0.14); color: #fb923c; border-color: rgba(251,146,60,0.35); }
 
     /* 보약 효과 알림 배너 (메인 페이지 최상단) */
     .guild-alert-banner {
@@ -1223,6 +1225,7 @@
 
     /* 열람 전용 계정: 변경 수단을 화면에서 제거. 실제 차단은 서버가 한다. */
     body.viewer-mode .rename-tool-btn,
+    body.viewer-mode .cutoff-edit-btn,
     body.viewer-mode .fine-action-group,
     body.viewer-mode .leave-btn { display: none !important; }
     .viewer-banner {
@@ -1267,8 +1270,12 @@
   <!-- 커트라인 -->
   <div class="cutoff-row">
     <div class="cutoff-card cutoff-card-green">
-      <div class="cutoff-label">현재 커트라인</div>
-      <div class="cutoff-value cutoff-value-green">55,000<span>점</span></div>
+      <div class="cutoff-label" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        현재 커트라인
+        <button type="button" class="rename-tool-btn cutoff-edit-btn" onclick="editCutoff()" title="이 값 미만(0점 포함)이 다음 업로드부터 벌금 대상이 됩니다">수정</button>
+      </div>
+      <div class="cutoff-value cutoff-value-green" id="cutoffValue">55,000<span>점</span></div>
+      <div id="cutoffMeta" style="font-size:0.75rem;color:var(--muted);margin-top:6px;">이 점수 미만(0점 포함)이면 벌금 납부 목록에 올라갑니다</div>
     </div>
   </div>
 
@@ -1900,6 +1907,11 @@ function renderFineTable(members, week) {
       ? `<button type="button" class="miss-badge" disabled aria-disabled="true">${cm}주 연속 미참</button>`
       : '';
 
+    // 커트라인 미달 라벨 — 이번 주 참여했지만 커트라인 미만
+    const belowBadge = m.below_cutoff
+      ? `<button type="button" class="miss-badge below-badge" disabled aria-disabled="true">커트라인 미달 ${fmt(m.score)}점</button>`
+      : '';
+
     // 지난주 미납부 라벨 — 이월 또는 미해결 2건 이상
     const pendingCount = m.pending_count || 0;
     const isCarryover = m.is_carryover === true;
@@ -1923,7 +1935,7 @@ function renderFineTable(members, week) {
 
     return `<tr>
       <td  style="color:var(--muted);font-size:0.8rem">${m.rank}</td>
-      <td>${m.name}${carryoverBadge}${missBadge}</td>
+      <td>${m.name}${carryoverBadge}${missBadge}${belowBadge}</td>
       <td><span class="rank-job">${m.job}</span></td>
       <td  style="font-weight:800">${m.fine_count}</td>
       <td  style="font-size:0.78rem;white-space:nowrap">${processedCell}</td>
@@ -2021,7 +2033,7 @@ function showExemptModal(name) {
   document.getElementById('exemptText').innerHTML = `
     <strong>${name}</strong> 길드원을 이번 주 벌금 면제 처리하시겠습니까?<br><br>
     <span style="color:var(--muted);font-size:0.85rem;">
-      신규 가입·부득이한 사유로 미참한 경우에 사용합니다.<br>
+      신규 가입·부득이한 사유로 미참하거나 커트라인에 못 미친 경우에 사용합니다.<br>
       이번 주 벌금 섹션에서만 제외되며, 다음 주 미참 시 다시 표시됩니다.
     </span>
   `;
@@ -2287,7 +2299,44 @@ function renderDeltaList(rows, kind) {
   }).join('') + `</div>`;
 }
 
+// ── 커트라인 (DB METADATA.cutoff_score — 업로드 스크립트가 같은 값을 읽는다) ──
+async function loadCutoff() {
+  try {
+    const res = await fetch('/api/cutoff');
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById('cutoffValue').innerHTML = `${fmt(d.cutoff)}<span>점</span>`;
+    let meta = '이 점수 미만(0점 포함)이면 벌금 납부 목록에 올라갑니다';
+    if (d.updated_by) {
+      const t = d.updated_at ? new Date(d.updated_at) : null;
+      meta += ` · 최근 수정: ${escapeAttr(d.updated_by)}${t && !isNaN(t) ? ` ${t.getMonth()+1}/${t.getDate()}` : ''}`;
+    }
+    document.getElementById('cutoffMeta').innerHTML = meta;
+  } catch (e) { /* 실패 시 기본 표시 유지 */ }
+}
+
+async function editCutoff() {
+  const cur = document.getElementById('cutoffValue').textContent.replace(/[^0-9]/g, '');
+  const input = prompt('새 커트라인 점수를 입력하세요.\n다음 주차 업로드부터 이 점수 미만(0점 포함)이 벌금 대상이 됩니다.', cur);
+  if (input === null) return;
+  const value = parseInt(String(input).replace(/[^0-9]/g, ''), 10);
+  if (!value) { alert('숫자로 입력해주세요.'); return; }
+  if (!confirm(`커트라인을 ${fmt(value)}점으로 변경할까요?`)) return;
+  const res = await fetch('/api/cutoff', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cutoff: value }),
+  });
+  if (!res.ok) {
+    let msg = '변경에 실패했습니다.';
+    try { const e = await res.json(); if (e.detail) msg = e.detail; } catch (_) {}
+    alert(msg); return;
+  }
+  await loadCutoff();
+  alert(`커트라인이 ${fmt(value)}점으로 변경되었습니다.`);
+}
+
 async function init() {
+  loadCutoff();
   // 관리 페이지: 리더보드 4열 + 벌금 + 전체 길드원
   const data = await fetchData();
   data.all_members = normalizeMembers(data.all_members);

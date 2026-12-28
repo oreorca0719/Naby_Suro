@@ -21,6 +21,8 @@ import boto3
 import httpx
 import os
 
+from guild_config import CUTOFF_SCORE as DEFAULT_CUTOFF
+
 
 def _load_env_file(path: str = ".env") -> None:
     if not os.path.exists(path):
@@ -949,9 +951,56 @@ async def refresh_weapon_marks(_admin: str = Depends(require_editor)):
     }
 
 
+# ── 커트라인 (관리자 페이지에서 설정, 업로드 스크립트가 같은 값을 읽는다) ──
+CUTOFF_MIN, CUTOFF_MAX = 1, 1_000_000
+
+
+def get_cutoff() -> int:
+    """METADATA.cutoff_score. 설정 전이면 guild_config 기본값."""
+    cached = _cache_get("cutoff")
+    if cached is not None:
+        return cached
+    meta = table.get_item(Key={"week": "METADATA", "rank": 0}).get("Item") or {}
+    try:
+        value = int(meta.get("cutoff_score") or DEFAULT_CUTOFF)
+    except (TypeError, ValueError):
+        value = DEFAULT_CUTOFF
+    _cache_set("cutoff", value)
+    return value
+
+
+@app.get("/api/cutoff")
+def read_cutoff(_admin: str = Depends(require_admin)):
+    meta = table.get_item(Key={"week": "METADATA", "rank": 0}).get("Item") or {}
+    return {
+        "cutoff": get_cutoff(),
+        "updated_by": meta.get("cutoff_updated_by"),
+        "updated_at": meta.get("cutoff_updated_at"),
+    }
+
+
+@app.put("/api/cutoff")
+def update_cutoff(payload: dict = Body(...), admin: str = Depends(require_editor)):
+    """커트라인 변경. 다음 업로드부터 이 값 미만(0점 포함)이 벌금 대상이 된다."""
+    try:
+        value = int(str(payload.get("cutoff", "")).replace(",", "").strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="숫자로 입력해주세요.")
+    if not (CUTOFF_MIN <= value <= CUTOFF_MAX):
+        raise HTTPException(status_code=400, detail="커트라인 값이 범위를 벗어났습니다.")
+    table.update_item(
+        Key={"week": "METADATA", "rank": 0},
+        UpdateExpression="SET cutoff_score = :c, cutoff_updated_by = :b, cutoff_updated_at = :t",
+        ExpressionAttributeValues={":c": value, ":b": admin, ":t": _kst_now_iso()},
+    )
+    _cache_clear()
+    return {"cutoff": value, "updated_by": admin}
+
+
 @app.get("/api/zero-score/{week}")
 def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
-    """벌금 납부 대상자 조회 — 해당 주차 0점 + 미해결 부과 이월 회원
+    """벌금 납부 대상자 조회 — 해당 주차 0점·커트라인 미달 + 미해결 부과 이월 회원
+    - 커트라인 미달 주차는 업로드 시 pending_weeks 에 들어오므로 pending 으로 함께 잡힌다
     - left_guild = True 회원은 자동 제외
     - 응답에 pending_weeks / pending_count / is_carryover 필드 포함
     """
@@ -961,6 +1010,7 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
+    CUTOFF_SCORE = get_cutoff()
 
     # 해당 주차 전체 회원 조회 (점수 필터 없이)
     resp = table.query(
@@ -985,7 +1035,7 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
             items.append(i)
 
     if not items:
-        empty = {"week": week, "members": []}
+        empty = {"week": week, "members": [], "cutoff": CUTOFF_SCORE}
         _cache_set(cache_key, empty)
         return empty
 
@@ -1024,6 +1074,8 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
         pending = list(i.get("pending_weeks") or [])
         score = int(i.get("score", 0))
         is_ghost = bool(i.get("is_ghost"))
+        # 이번 주 외의 미해결 주차가 남아 있으면 이월 (이번 주 미달로 생긴 pending 은 이월이 아님)
+        carried = any(w != week for w in pending)
         return {
             # 자리표시 레코드는 실제 등수가 없으므로 "-" 표시
             "rank":               "-" if is_ghost else int(i["rank"]),
@@ -1037,7 +1089,9 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
             "pending_count":      len(pending),
             # 이번 주는 정상 참여(score > 0)인데 과거 미해결로 잔존하는 이월 회원
             # 자리표시 레코드도 이월 케이스이므로 동일 처리
-            "is_carryover":       score > 0 or is_ghost,
+            "is_carryover":       carried or is_ghost,
+            # 이번 주 참여는 했지만 커트라인 미만
+            "below_cutoff":       (not is_ghost) and 0 < score < CUTOFF_SCORE,
             "is_ghost":           is_ghost,
             # 감사 정보: 어느 관리자가 언제 어떤 작업을 했는지
             "processed_by":       i.get("processed_by"),
@@ -1050,7 +1104,7 @@ def get_zero_score_members(week: str, _admin: str = Depends(require_admin)):
         [_build_row(i) for i in items],
         key=lambda x: (x["rank"] == "-", x["rank"] if x["rank"] != "-" else 0),
     )
-    result = {"week": week, "members": zero_members}
+    result = {"week": week, "members": zero_members, "cutoff": CUTOFF_SCORE}
     _cache_set(cache_key, result)
     return result
 
